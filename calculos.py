@@ -61,20 +61,35 @@ def limpiar_costo(serie: pd.Series) -> pd.Series:
     return costo.replace(0, np.nan)
 
 
+def _coincide(proveedor: pd.Series, nombres: list[str], exacta: bool) -> pd.Series:
+    """True para las filas cuyo proveedor coincide con alguno de los nombres."""
+    nombres = [n.strip().upper() for n in nombres if n and n.strip()]
+    if not nombres:
+        return pd.Series(False, index=proveedor.index)
+    if exacta:
+        return proveedor.isin(nombres)
+    return proveedor.apply(lambda p: any(n in p for n in nombres))
+
+
 def calcular_precios(
     df: pd.DataFrame,
     tipo_de_cambio: float,
     margenes: list[float],
     proveedores_recargo: list[str],
     recargo_pct: float,
-    coincidencia_exacta: bool = True,
+    coincidencia_exacta: bool = False,
+    proveedores_mxn: list[str] = (),
+    rellenar_por_proveedor: bool = True,
 ) -> pd.DataFrame:
-    """Agrega Costo MXN, marca de recargo y una columna de precio por margen.
+    """Agrega Costo MXN, marca de recargo, observación y una columna de precio por margen.
 
     Orden del cálculo:
       1. Costo en MXN (multiplica por tipo de cambio si Moneda == USD).
-      2. Recargo adicional a los proveedores indicados (p. ej. Vera +4%).
-      3. Margen sobre el costo con recargo: costo_base * (1 + margen).
+         Los proveedores de `proveedores_mxn` siempre facturan en pesos: si una compra
+         suya aparece en USD se toma como error de captura y se descarta ese costo.
+      2. Si una compra no tiene costo, usa el costo más reciente del mismo proveedor.
+      3. Recargo adicional a los proveedores indicados (p. ej. Vera +4%).
+      4. Margen sobre el costo con recargo: costo_base * (1 + margen).
     """
     faltantes = [c for c in (COL_COSTO, COL_MONEDA, COL_PROVEEDOR) if c not in df.columns]
     if faltantes:
@@ -85,22 +100,39 @@ def calcular_precios(
 
     salida = df.copy()
     costo = limpiar_costo(salida[COL_COSTO])
+    proveedor = _normalizar(salida[COL_PROVEEDOR])
+    observacion = pd.Series("", index=salida.index)
 
     es_usd = _normalizar(salida[COL_MONEDA]) == "USD"
+    solo_mxn = _coincide(proveedor, list(proveedores_mxn), coincidencia_exacta)
+    usd_invalido = es_usd & solo_mxn & costo.notna()
+    costo = costo.mask(usd_invalido)
+    observacion[usd_invalido] = "Capturado en USD; se usó el costo en pesos del proveedor"
+
     costo_mxn = costo.where(~es_usd, costo * tipo_de_cambio)
+    salida[COL_MONEDA] = np.where(es_usd & ~solo_mxn, "USD", "MXN")
 
-    proveedor = _normalizar(salida[COL_PROVEEDOR])
-    nombres = [p.strip().upper() for p in proveedores_recargo if p.strip()]
-    if not nombres:
-        con_recargo = pd.Series(False, index=salida.index)
-    elif coincidencia_exacta:
-        con_recargo = proveedor.isin(nombres)
-    else:
-        con_recargo = proveedor.apply(lambda p: any(n in p for n in nombres))
+    if rellenar_por_proveedor:
+        orden = pd.Series(range(len(salida)), index=salida.index)
+        fecha = (
+            pd.to_datetime(salida[COL_FECHA], dayfirst=True, errors="coerce")
+            if COL_FECHA in salida.columns else pd.Series(pd.NaT, index=salida.index)
+        )
+        validos = pd.DataFrame({"prov": proveedor, "costo": costo_mxn, "fecha": fecha, "orden": orden})
+        validos = validos[validos["costo"].notna()].sort_values(["fecha", "orden"], na_position="first")
+        referencia = validos.groupby("prov")["costo"].last()
+        faltante = costo_mxn.isna()
+        relleno = proveedor[faltante].map(referencia)
+        costo_mxn = costo_mxn.fillna(relleno)
+        rellenado = faltante & costo_mxn.notna()
+        observacion[rellenado & (observacion == "")] = "Sin costo; se usó el costo más reciente del proveedor"
 
+    con_recargo = _coincide(proveedor, proveedores_recargo, coincidencia_exacta)
     costo_base = costo_mxn.where(~con_recargo, costo_mxn * (1 + recargo_pct / 100))
 
     salida["Costo MXN"] = costo_mxn.round(2)
+    salida["Costo estimado"] = observacion != ""
+    salida["Observación"] = observacion
     salida["Recargo aplicado"] = con_recargo
     for margen in margenes:
         salida[f"Precio Caja {formato_pct(margen)}%"] = (costo_base * (1 + margen / 100)).round(2)
@@ -139,9 +171,10 @@ def resumir_por_descripcion(
     df = df.sort_values(["_fecha", "_orden"], na_position="first")
 
     # Última compra con costo; si una descripción nunca tuvo costo, su última compra
-    con_costo = df[df["Costo MXN"].notna()].groupby(llaves, sort=False).tail(1)
-    sin_costo = df[~df.set_index(llaves).index.isin(con_costo.set_index(llaves).index)]
-    ultimas = pd.concat([con_costo, sin_costo.groupby(llaves, sort=False).tail(1)])
+    estimado = df["Costo estimado"] if "Costo estimado" in df.columns else False
+    prioridad = np.where(df["Costo MXN"].isna(), 0, np.where(estimado, 1, 2))
+    df["_prioridad"] = prioridad
+    ultimas = df.sort_values(["_prioridad", "_fecha", "_orden"], na_position="first").groupby(llaves, sort=False).tail(1)
 
     totales = {}
     if COL_CAJAS in df.columns:
@@ -156,7 +189,7 @@ def resumir_por_descripcion(
     columnas = [
         "_desc", COL_CODIGO, COL_LINEA, COL_PROVEEDOR, "Última compra",
         "Compras", "Cajas compradas", "Tarimas compradas",
-        COL_MONEDA, COL_COSTO, "Costo MXN", "Recargo aplicado", *columnas_precio,
+        COL_MONEDA, COL_COSTO, "Costo MXN", "Recargo aplicado", *columnas_precio, "Observación",
     ]
     resumen = resumen[[c for c in columnas if c in resumen.columns]]
     resumen = resumen.rename(columns={
@@ -166,4 +199,5 @@ def resumir_por_descripcion(
         COL_PROVEEDOR: "Proveedor (última compra)" if not separar_por_proveedor else "Proveedor",
         COL_COSTO: "Costo Caja (última compra)",
     })
-    return resumen.sort_values("Descripción").reset_index(drop=True)
+    orden = ["Descripción", "Proveedor"] if separar_por_proveedor else ["Descripción"]
+    return resumen.sort_values(orden).reset_index(drop=True)

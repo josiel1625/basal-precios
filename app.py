@@ -84,10 +84,16 @@ with st.sidebar:
         help="Apagado: aplica el recargo a cualquier proveedor que contenga el texto (p. ej. 'VERA' encuentra 'VERA LUGO ANDRES MIGUEL').",
     )
 
+    texto_mxn = st.text_input(
+        "Proveedores siempre en pesos",
+        value="VERA",
+        help="Si una compra de estos proveedores aparece en USD, se descarta ese costo y se usa su costo en pesos más reciente.",
+    )
+
     st.subheader("Tabla")
     separar_por_proveedor = st.toggle(
         "Separar por proveedor",
-        value=False,
+        value=True,
         help="Encendido: una fila por descripción y proveedor. Apagado: una fila por descripción con la compra más reciente.",
     )
 
@@ -148,6 +154,7 @@ try:
         proveedores_recargo=proveedores_recargo,
         recargo_pct=recargo_pct,
         coincidencia_exacta=coincidencia_exacta,
+        proveedores_mxn=texto_mxn.split(","),
     )
     resumen = resumir_por_descripcion(detalle, margenes, separar_por_proveedor)
 except (KeyError, ValueError) as error:
@@ -189,7 +196,8 @@ st.dataframe(
     },
 )
 st.caption(
-    "Costo y precios de la compra más reciente con costo registrado. "
+    "Costo y precios de la compra más reciente con costo registrado. Si un producto no tiene costo, "
+    "se usa el costo más reciente del mismo proveedor (ver Observación). "
     "Compras, cajas y tarimas suman todas las compras del archivo."
 )
 
