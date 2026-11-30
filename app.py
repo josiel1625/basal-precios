@@ -10,8 +10,9 @@ import streamlit as st
 
 import drive
 from calculos import (
-    COL_PROVEEDOR,
+    COLUMNAS_OCULTAS,
     calcular_precios,
+    resumir_por_descripcion,
     formato_pct,
     leer_csv,
     parsear_margenes,
@@ -79,8 +80,15 @@ with st.sidebar:
     recargo_pct = st.number_input("Recargo adicional (%)", min_value=0.0, value=4.0, step=0.5)
     coincidencia_exacta = st.toggle(
         "Nombre exacto",
-        value=True,
-        help="Apagado: aplica el recargo a cualquier proveedor que contenga el nombre (p. ej. 'Vera Distribuciones').",
+        value=False,
+        help="Apagado: aplica el recargo a cualquier proveedor que contenga el texto (p. ej. 'VERA' encuentra 'VERA LUGO ANDRES MIGUEL').",
+    )
+
+    st.subheader("Tabla")
+    separar_por_proveedor = st.toggle(
+        "Separar por proveedor",
+        value=False,
+        help="Encendido: una fila por descripción y proveedor. Apagado: una fila por descripción con la compra más reciente.",
     )
 
 try:
@@ -130,36 +138,41 @@ else:
 
 # ---------- Cálculo ----------
 try:
-    df = calcular_precios(
-        leer_csv(contenido),
+    original = leer_csv(contenido)
+    original.columns = [str(c).strip() for c in original.columns]
+    original = original.drop(columns=[c for c in COLUMNAS_OCULTAS if c in original.columns])
+    detalle = calcular_precios(
+        original,
         tipo_de_cambio=st.session_state["tc"],
         margenes=margenes,
         proveedores_recargo=proveedores_recargo,
         recargo_pct=recargo_pct,
         coincidencia_exacta=coincidencia_exacta,
     )
+    resumen = resumir_por_descripcion(detalle, margenes, separar_por_proveedor)
 except (KeyError, ValueError) as error:
     st.error(str(error))
     st.stop()
 
 columnas_precio = [f"Precio Caja {formato_pct(m)}%" for m in margenes]
+col_proveedor = "Proveedor" if separar_por_proveedor else "Proveedor (última compra)"
 
 m1, m2, m3 = st.columns(3)
-m1.metric("Registros", f"{len(df):,}")
-m2.metric("Con recargo", f"{int(df['Recargo aplicado'].sum()):,}")
-m3.metric("Sin costo", f"{int(df['Costo MXN'].isna().sum()):,}")
+m1.metric("Productos", f"{len(resumen):,}")
+m2.metric("Con recargo", f"{int(resumen['Recargo aplicado'].sum()):,}")
+m3.metric("Sin costo", f"{int(resumen['Costo MXN'].isna().sum()):,}")
 
 # ---------- Filtros ----------
 f1, f2 = st.columns([1, 2])
 with f1:
-    proveedores = sorted(df[COL_PROVEEDOR].dropna().astype(str).str.strip().unique())
+    proveedores = sorted(resumen[col_proveedor].dropna().astype(str).str.strip().unique())
     seleccion = st.multiselect("Proveedor", proveedores)
 with f2:
-    busqueda = st.text_input("Buscar en cualquier columna")
+    busqueda = st.text_input("Buscar producto")
 
-vista = df
+vista = resumen
 if seleccion:
-    vista = vista[vista[COL_PROVEEDOR].astype(str).str.strip().isin(seleccion)]
+    vista = vista[vista[col_proveedor].astype(str).str.strip().isin(seleccion)]
 if busqueda:
     coincide = vista.astype(str).apply(lambda col: col.str.contains(busqueda, case=False, regex=False)).any(axis=1)
     vista = vista[coincide]
@@ -169,8 +182,24 @@ st.dataframe(
     vista,
     width="stretch",
     hide_index=True,
-    column_config={c: formato_dinero for c in ["Costo MXN", *columnas_precio]},
+    column_config={
+        **{c: formato_dinero for c in ["Costo MXN", *columnas_precio]},
+        "Recargo aplicado": st.column_config.CheckboxColumn("Recargo"),
+        "Cajas compradas": st.column_config.NumberColumn(format="%d"),
+    },
 )
+st.caption(
+    "Costo y precios de la compra más reciente con costo registrado. "
+    "Compras, cajas y tarimas suman todas las compras del archivo."
+)
+
+with st.expander("Ver detalle por compra"):
+    st.dataframe(
+        detalle,
+        width="stretch",
+        hide_index=True,
+        column_config={c: formato_dinero for c in ["Costo MXN", *columnas_precio]},
+    )
 
 # ---------- Descargas ----------
 base = nombre_archivo.rsplit(".", 1)[0] + " - precios"
@@ -183,7 +212,9 @@ d1.download_button(
     width="stretch",
 )
 excel = io.BytesIO()
-vista.to_excel(excel, index=False, sheet_name="Precios")
+with pd.ExcelWriter(excel) as writer:
+    vista.to_excel(writer, index=False, sheet_name="Precios")
+    detalle.to_excel(writer, index=False, sheet_name="Detalle")
 d2.download_button(
     "Descargar Excel",
     excel.getvalue(),

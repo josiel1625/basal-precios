@@ -9,6 +9,15 @@ import pandas as pd
 COL_COSTO = "Costo Caja"
 COL_MONEDA = "Moneda"
 COL_PROVEEDOR = "Proveedor"
+COL_DESCRIPCION = "Descripcion_Producto"
+COL_FECHA = "Fecha"
+COL_CODIGO = "Codigo_Basal"
+COL_LINEA = "Linea"
+COL_CAJAS = "Total Cajas"
+COL_TARIMAS = "Total Tarimas"
+
+# Columnas que no se muestran en la app
+COLUMNAS_OCULTAS = ["RFC PROVEEDOR", "Status"]
 
 
 def leer_csv(contenido) -> pd.DataFrame:
@@ -97,3 +106,64 @@ def calcular_precios(
         salida[f"Precio Caja {formato_pct(margen)}%"] = (costo_base * (1 + margen / 100)).round(2)
 
     return salida
+
+
+def _numero(serie: pd.Series) -> pd.Series:
+    return pd.to_numeric(serie.astype(str).str.replace(r"[$,\s]", "", regex=True), errors="coerce")
+
+
+def resumir_por_descripcion(
+    df_calculado: pd.DataFrame,
+    margenes: list[float],
+    separar_por_proveedor: bool = False,
+) -> pd.DataFrame:
+    """Una fila por descripción (o por descripción y proveedor).
+
+    Toma el costo y los precios de la compra más reciente que tenga costo;
+    suma cajas y tarimas de todas las compras de esa descripción.
+    """
+    if COL_DESCRIPCION not in df_calculado.columns:
+        raise KeyError(f"No se encontró la columna '{COL_DESCRIPCION}' en el CSV.")
+
+    df = df_calculado.copy()
+    df["_desc"] = df[COL_DESCRIPCION].fillna("").astype(str).str.strip()
+    df = df[df["_desc"] != ""]
+    llaves = ["_desc", COL_PROVEEDOR] if separar_por_proveedor else ["_desc"]
+
+    # Orden cronológico; el orden del archivo desempata compras del mismo día
+    df["_orden"] = range(len(df))
+    if COL_FECHA in df.columns:
+        df["_fecha"] = pd.to_datetime(df[COL_FECHA], dayfirst=True, errors="coerce")
+    else:
+        df["_fecha"] = pd.NaT
+    df = df.sort_values(["_fecha", "_orden"], na_position="first")
+
+    # Última compra con costo; si una descripción nunca tuvo costo, su última compra
+    con_costo = df[df["Costo MXN"].notna()].groupby(llaves, sort=False).tail(1)
+    sin_costo = df[~df.set_index(llaves).index.isin(con_costo.set_index(llaves).index)]
+    ultimas = pd.concat([con_costo, sin_costo.groupby(llaves, sort=False).tail(1)])
+
+    totales = {}
+    if COL_CAJAS in df.columns:
+        totales["Cajas compradas"] = df.assign(_v=_numero(df[COL_CAJAS])).groupby(llaves)["_v"].sum()
+    if COL_TARIMAS in df.columns:
+        totales["Tarimas compradas"] = df.assign(_v=_numero(df[COL_TARIMAS])).groupby(llaves)["_v"].sum()
+    totales["Compras"] = df.groupby(llaves).size()
+    resumen = ultimas.set_index(llaves).join(pd.DataFrame(totales)).reset_index()
+
+    resumen["Última compra"] = resumen["_fecha"].dt.strftime("%d/%m/%Y")
+    columnas_precio = [f"Precio Caja {formato_pct(m)}%" for m in margenes]
+    columnas = [
+        "_desc", COL_CODIGO, COL_LINEA, COL_PROVEEDOR, "Última compra",
+        "Compras", "Cajas compradas", "Tarimas compradas",
+        COL_MONEDA, COL_COSTO, "Costo MXN", "Recargo aplicado", *columnas_precio,
+    ]
+    resumen = resumen[[c for c in columnas if c in resumen.columns]]
+    resumen = resumen.rename(columns={
+        "_desc": "Descripción",
+        COL_CODIGO: "Código",
+        COL_LINEA: "Línea",
+        COL_PROVEEDOR: "Proveedor (última compra)" if not separar_por_proveedor else "Proveedor",
+        COL_COSTO: "Costo Caja (última compra)",
+    })
+    return resumen.sort_values("Descripción").reset_index(drop=True)
